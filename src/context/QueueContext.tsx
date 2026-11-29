@@ -1,151 +1,119 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AppState } from 'react-native';
+import { useStore } from 'zustand';
 import { alertFeed } from '../services/alertFeed';
 import { incidentApi } from '../services/incidentApi';
-import type { Incident, LiveAlertEvent, SeverityFilter } from '../types/incident';
+import { loadBookmarks } from '../storage/bookmarks';
+import { createQueueStore, type QueueState, type QueueStore } from '../store/queueStore';
 
-export const BOOKMARKS_STORAGE_KEY = 'incident_queue:bookmarks';
+export { BOOKMARKS_STORAGE_KEY } from '../storage/bookmarks';
 
-interface QueueContextValue {
-  incidents: Incident[];
-  bookmarkedIds: string[];
-  query: string;
-  setQuery: (next: string) => void;
-  severity: SeverityFilter;
-  setSeverity: (next: SeverityFilter) => void;
-  bookmarkedOnly: boolean;
-  setBookmarkedOnly: (next: boolean) => void;
-  isLoading: boolean;
-  liveAlertCount: number;
-  now: number;
-  lastSyncedAt: number;
-  toggleBookmark: (id: string) => Promise<void>;
-  refresh: () => void;
+const QueueStoreContext = createContext<QueueStore | null>(null);
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
 }
 
-const QueueContext = createContext<QueueContextValue | null>(null);
-
+/**
+ * Owns one store per mounted screen plus every side effect that feeds it. The context value
+ * is the store itself (a stable reference), so the provider never re-renders consumers;
+ * components subscribe to narrow slices through `useQueueStore(selector)`.
+ */
 export function QueueProvider({ children }: { children: ReactNode }) {
-  const [incidents, setIncidents] = useState<Incident[]>(() => incidentApi.getSeedIncidents());
-  const [bookmarkedIds, setBookmarkedIds] = useState<string[]>([]);
-  const [query, setQuery] = useState('');
-  const [severity, setSeverity] = useState<SeverityFilter>('ALL');
-  const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
-  const [liveAlertCount, setLiveAlertCount] = useState(0);
-  const [now, setNow] = useState(() => Date.now());
-  const [lastSyncedAt, setLastSyncedAt] = useState(() => Date.now());
+  const [store] = useState(createQueueStore);
+  const searchControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
+    // Every search cancels the previous one, so a slow response for an older query can
+    // never land after (and overwrite) the newest one.
+    const runSearch = (query: string) => {
+      searchControllerRef.current?.abort();
+      const controller = new AbortController();
+      searchControllerRef.current = controller;
+      store.getState().setLoading(true);
 
-  useEffect(() => {
-    AsyncStorage.getItem(BOOKMARKS_STORAGE_KEY).then((raw) => {
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            setBookmarkedIds(parsed);
-          }
-        } catch {
-          setBookmarkedIds([]);
-        }
-      }
-    });
-  }, []);
-
-  useEffect(() => {
-    setIsLoading(true);
-    incidentApi.searchIncidents(query).then((results) => {
-      setIncidents(results);
-      setLastSyncedAt(Date.now());
-      setIsLoading(false);
-    });
-  }, [query]);
-
-  const handleIncomingAlert = (event: LiveAlertEvent) => {
-    setLiveAlertCount((count) => count + 1);
-    setIncidents((current) =>
-      current.map((item) =>
-        item.id === event.incidentId
-          ? {
-              ...item,
-              alertCount: item.alertCount + (event.deltaAlerts ?? 1),
-              status: event.status ?? item.status,
-              summary: event.summary ?? item.summary,
-              updatedAt: event.timestamp,
+      incidentApi
+        .searchIncidents(query, { signal: controller.signal })
+        .then(
+          (results) => {
+            if (!controller.signal.aborted) {
+              store.getState().applySearchResults(results);
             }
-          : item,
-      ),
-    );
-  };
-
-  const refresh = () => {
-    incidentApi.searchIncidents(query).then((results) => {
-      setIncidents(results);
-      setLastSyncedAt(Date.now());
-    });
-  };
-
-  useEffect(() => {
-    const connectFeed = () => {
-      alertFeed.subscribe((event) => handleIncomingAlert(event));
-      alertFeed.start();
+          },
+          (error: unknown) => {
+            if (!isAbortError(error)) {
+              console.warn('Incident search failed', error);
+            }
+          },
+        )
+        .finally(() => {
+          if (searchControllerRef.current === controller) {
+            searchControllerRef.current = null;
+            store.getState().setLoading(false);
+          }
+        });
     };
 
-    connectFeed();
-
-    AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') {
-        connectFeed();
-        refresh();
+    // Search on mount, then whenever the query changes. Reading the query from the store
+    // (not a closure) means the foreground refresh below always uses the current query.
+    runSearch(store.getState().query);
+    const unsubscribeQuery = store.subscribe((state, prev) => {
+      if (state.query !== prev.query) {
+        runSearch(state.query);
       }
     });
-  }, []);
 
-  const toggleBookmark = async (id: string) => {
-    const raw = await AsyncStorage.getItem(BOOKMARKS_STORAGE_KEY);
-    const stored: string[] = raw ? JSON.parse(raw) : [];
-    const next = stored.includes(id)
-      ? stored.filter((existing) => existing !== id)
-      : [...stored, id];
-    await AsyncStorage.setItem(BOOKMARKS_STORAGE_KEY, JSON.stringify(next));
-    setBookmarkedIds(next);
-  };
+    // Exactly one feed subscription for the lifetime of the screen.
+    const unsubscribeFeed = alertFeed.subscribe((event) => {
+      store.getState().applyLiveAlert(event);
+    });
+    alertFeed.start();
 
-  return (
-    <QueueContext.Provider
-      value={{
-        incidents,
-        bookmarkedIds,
-        query,
-        setQuery,
-        severity,
-        setSeverity,
-        bookmarkedOnly,
-        setBookmarkedOnly,
-        isLoading,
-        liveAlertCount,
-        now,
-        lastSyncedAt,
-        toggleBookmark,
-        refresh,
-      }}
-    >
-      {children}
-    </QueueContext.Provider>
-  );
+    const appStateSubscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        alertFeed.start(); // No-op if already running.
+        runSearch(store.getState().query);
+      } else if (nextState === 'background') {
+        alertFeed.stop();
+      }
+    });
+
+    return () => {
+      appStateSubscription.remove();
+      unsubscribeQuery();
+      unsubscribeFeed();
+      if (alertFeed.getListenerCount() === 0) {
+        alertFeed.stop();
+      }
+      searchControllerRef.current?.abort();
+      searchControllerRef.current = null;
+    };
+  }, [store]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadBookmarks().then((stored) => {
+      if (!cancelled) {
+        store.getState().hydrateBookmarks(stored);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [store]);
+
+  return <QueueStoreContext.Provider value={store}>{children}</QueueStoreContext.Provider>;
 }
 
-export function useQueue(): QueueContextValue {
-  const ctx = useContext(QueueContext);
-  if (!ctx) {
-    throw new Error('useQueue must be used within a QueueProvider');
+function useQueueStoreApi(): QueueStore {
+  const store = useContext(QueueStoreContext);
+  if (!store) {
+    throw new Error('useQueueStore must be used within a QueueProvider');
   }
-  return ctx;
+  return store;
+}
+
+/** Subscribe to a slice of queue state. Components re-render only when that slice changes. */
+export function useQueueStore<T>(selector: (state: QueueState) => T): T {
+  return useStore(useQueueStoreApi(), selector);
 }

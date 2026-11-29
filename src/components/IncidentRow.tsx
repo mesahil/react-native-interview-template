@@ -1,18 +1,41 @@
-import { useState } from 'react';
+import { memo, useCallback } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { useQueue } from '../context/QueueContext';
-import type { Incident } from '../types/incident';
+import { useQueueStore } from '../context/QueueContext';
 
 interface IncidentRowProps {
-  incident: Incident;
+  incidentId: string;
 }
 
-export function IncidentRow({ incident }: IncidentRowProps) {
-  const { bookmarkedIds, toggleBookmark } = useQueue();
-  const [expanded, setExpanded] = useState(false);
-  const [draftNote, setDraftNote] = useState('');
+/**
+ * A list row keyed by incident id. All per-row state (expanded, draft note, bookmark,
+ * pending acknowledge) lives in the store keyed by id, never in component state, so
+ * FlashList cell recycling cannot carry it over to another incident. Each row subscribes
+ * only to its own slices, so a change to one incident re-renders only that row.
+ */
+function IncidentRowComponent({ incidentId }: IncidentRowProps) {
+  const incident = useQueueStore((s) => s.incidentsById[incidentId]);
+  const bookmarked = useQueueStore((s) => s.bookmarkedIds.includes(incidentId));
+  const expanded = useQueueStore((s) => s.rowUi[incidentId]?.expanded ?? false);
+  const draftNote = useQueueStore((s) => s.rowUi[incidentId]?.draftNote ?? '');
+  const ackPending = useQueueStore((s) => s.pendingAcks[incidentId] === true);
+  const toggleBookmark = useQueueStore((s) => s.toggleBookmark);
+  const toggleExpanded = useQueueStore((s) => s.toggleExpanded);
+  const setDraftNote = useQueueStore((s) => s.setDraftNote);
+  const acknowledge = useQueueStore((s) => s.acknowledge);
 
-  const bookmarked = bookmarkedIds.includes(incident.id);
+  const onToggleBookmark = useCallback(() => toggleBookmark(incidentId), [toggleBookmark, incidentId]);
+  const onToggleExpanded = useCallback(() => toggleExpanded(incidentId), [toggleExpanded, incidentId]);
+  const onChangeNote = useCallback(
+    (text: string) => setDraftNote(incidentId, text),
+    [setDraftNote, incidentId],
+  );
+  const onAcknowledge = useCallback(() => {
+    void acknowledge(incidentId);
+  }, [acknowledge, incidentId]);
+
+  if (!incident) {
+    return null;
+  }
 
   return (
     <View style={styles.card} testID={`incident-row-${incident.id}`}>
@@ -45,21 +68,35 @@ export function IncidentRow({ incident }: IncidentRowProps) {
             <Text style={styles.statusText}>{incident.status}</Text>
           </View>
         </View>
-        <Pressable
-          testID={`bookmark-button-${incident.id}`}
-          accessibilityRole="button"
-          accessibilityState={{ selected: bookmarked }}
-          accessibilityLabel={bookmarked ? `Remove bookmark ${incident.id}` : `Bookmark ${incident.id}`}
-          onPress={() => {
-            void toggleBookmark(incident.id);
-          }}
-          style={[styles.bookmarkBtn, bookmarked && styles.bookmarkBtnActive]}
-          hitSlop={8}
-        >
-          <Text style={[styles.bookmarkText, bookmarked && styles.bookmarkTextActive]}>
-            {bookmarked ? 'Saved' : 'Save'}
-          </Text>
-        </Pressable>
+        <View style={styles.actions}>
+          {incident.status === 'OPEN' ? (
+            <Pressable
+              testID={`ack-button-${incident.id}`}
+              accessibilityRole="button"
+              accessibilityLabel={`Acknowledge ${incident.id}`}
+              accessibilityState={{ disabled: ackPending }}
+              disabled={ackPending}
+              onPress={onAcknowledge}
+              style={styles.ackBtn}
+              hitSlop={8}
+            >
+              <Text style={styles.ackText}>Acknowledge</Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            testID={`bookmark-button-${incident.id}`}
+            accessibilityRole="button"
+            accessibilityState={{ selected: bookmarked }}
+            accessibilityLabel={bookmarked ? `Remove bookmark ${incident.id}` : `Bookmark ${incident.id}`}
+            onPress={onToggleBookmark}
+            style={[styles.bookmarkBtn, bookmarked && styles.bookmarkBtnActive]}
+            hitSlop={8}
+          >
+            <Text style={[styles.bookmarkText, bookmarked && styles.bookmarkTextActive]}>
+              {bookmarked ? 'Saved' : 'Save'}
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       <Text style={styles.title} numberOfLines={1}>
@@ -73,7 +110,7 @@ export function IncidentRow({ incident }: IncidentRowProps) {
           testID={`expand-button-${incident.id}`}
           accessibilityRole="button"
           accessibilityState={{ expanded }}
-          onPress={() => setExpanded((prev) => !prev)}
+          onPress={onToggleExpanded}
           hitSlop={8}
         >
           <Text style={styles.expandText}>{expanded ? 'Hide details' : 'Details & note'}</Text>
@@ -86,7 +123,7 @@ export function IncidentRow({ incident }: IncidentRowProps) {
           <TextInput
             testID={`note-input-${incident.id}`}
             value={draftNote}
-            onChangeText={setDraftNote}
+            onChangeText={onChangeNote}
             placeholder="Add a quick triage note..."
             placeholderTextColor="#6B7785"
             style={styles.noteInput}
@@ -96,6 +133,8 @@ export function IncidentRow({ incident }: IncidentRowProps) {
     </View>
   );
 }
+
+export const IncidentRow = memo(IncidentRowComponent);
 
 const styles = StyleSheet.create({
   card: {
@@ -162,6 +201,24 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '700',
     letterSpacing: 0.4,
+  },
+  actions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  ackBtn: {
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#5A3A1F',
+    backgroundColor: '#2A1E12',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  ackText: {
+    color: '#F2B36B',
+    fontSize: 12,
+    fontWeight: '600',
   },
   bookmarkBtn: {
     borderRadius: 6,
